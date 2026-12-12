@@ -8,6 +8,7 @@ async function openDocuments(
   page: Page,
   capabilities: string[],
   parserTypes: string[],
+  engineId = 'example/LocalEngine',
 ) {
   await installLangBotApiMocks(page, {
     authenticated: true,
@@ -16,7 +17,11 @@ async function openDocuments(
   const base = {
     uuid: 'files',
     name: 'Files',
-    knowledge_engine: { name: { en_US: 'Local engine' }, capabilities },
+    knowledge_engine: {
+      plugin_id: engineId,
+      name: { en_US: 'Local engine' },
+      capabilities,
+    },
   };
   const parser = {
     plugin_id: 'qa/documents',
@@ -55,11 +60,20 @@ async function openDocuments(
   return { requests, uploads, fileUploads: () => fileUploads };
 }
 
-async function dropFile(page: Page, name: string, type = '') {
+async function dropFile(
+  page: Page,
+  name: string,
+  type = '',
+  contents: string | number[] = 'fixture',
+) {
   await page.locator('label[for=file-upload]').evaluate(
     (label, args) => {
       const transfer = new DataTransfer();
-      transfer.items.add(new File(['fixture'], args.name, { type: args.type }));
+      const bytes =
+        typeof args.contents === 'string'
+          ? args.contents
+          : new Uint8Array(args.contents);
+      transfer.items.add(new File([bytes], args.name, { type: args.type }));
       label.dispatchEvent(
         new DragEvent('drop', {
           bubbles: true,
@@ -68,7 +82,7 @@ async function dropFile(page: Page, name: string, type = '') {
         }),
       );
     },
-    { name, type },
+    { name, type, contents },
   );
 }
 
@@ -120,7 +134,13 @@ test('files without a matching parser are blocked before uploading', async ({
   );
   const input = page.locator('input[type=file]');
   await expect(input).not.toHaveAttribute('accept', /\.xlsx/);
-  for (const name of ['unknown.xlsx', 'program.exe', 'unknown.oddformat']) {
+  for (const name of [
+    'unknown.xlsx',
+    'program.exe',
+    'unknown.oddformat',
+    'prices.csv',
+    'README',
+  ]) {
     await dropFile(page, name);
     await expect(
       page.getByText(/No parser supports this file type/),
@@ -133,6 +153,78 @@ test('files without a matching parser are blocked before uploading', async ({
   expect(requests).toContain(spreadsheetMime);
   expect(fileUploads()).toBe(0);
   expect(uploads).toEqual([]);
+});
+
+test('LangRAG reads plain text beyond the built-in extensions', async ({
+  page,
+}) => {
+  const { uploads } = await openDocuments(
+    page,
+    ['doc_ingestion', 'doc_parsing'],
+    [],
+    'langbot-team/LangRAG',
+  );
+  await expect(page.locator('input[type=file]')).toHaveAttribute(
+    'accept',
+    /\.csv/,
+  );
+  await dropFile(
+    page,
+    'prices.csv',
+    'application/vnd.ms-excel',
+    '商品,价格\r\n咖啡,17',
+  );
+  await expect.poll(() => uploads.length).toBe(1);
+  await dropFile(page, 'README', '', 'Café\n議事録');
+  await expect.poll(() => uploads.length).toBe(2);
+  await dropFile(page, 'meeting.notes', '', [0xff, 0xfe, 0x41, 0x00]);
+  await expect
+    .poll(() => uploads)
+    .toEqual([
+      { file_id: 'stored-file' },
+      { file_id: 'stored-file' },
+      { file_id: 'stored-file' },
+    ]);
+  for (const [name, type, contents] of [
+    ['binary.csv', 'text/csv', 'name,value\n' + 'x'.repeat(8192) + '\x00'],
+    ['invalid', '', [0xc3, 0x28]],
+    ['program.exe', 'text/plain', 'fixture'],
+    ['workbook.xlsx', '', 'fixture'],
+  ] as const) {
+    await dropFile(
+      page,
+      name,
+      type,
+      typeof contents === 'string' ? contents : [...contents],
+    );
+    await expect(
+      page.getByText(/No parser supports this file type/),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+  }
+  expect(uploads).toHaveLength(3);
+});
+
+test('LangRAG uses a registered parser for extra text formats', async ({
+  page,
+}) => {
+  const { uploads } = await openDocuments(
+    page,
+    ['doc_ingestion', 'doc_parsing'],
+    ['text/csv'],
+    'langbot-team/LangRAG',
+  );
+  await dropFile(
+    page,
+    'prices.csv',
+    'application/vnd.ms-excel',
+    'name,price\napple,2',
+  );
+  await expect(page.getByRole('combobox')).toContainText('Document parser');
+  await page.getByRole('button', { name: 'Upload', exact: true }).click();
+  await expect
+    .poll(() => uploads)
+    .toEqual([{ file_id: 'stored-file', parser_plugin_id: 'qa/documents' }]);
 });
 
 test('empty browser MIME uses the extension and preserves native document parsing', async ({

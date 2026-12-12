@@ -14,8 +14,8 @@ import { Button } from '@/components/ui/button';
 import { httpClient } from '@/app/infra/http/HttpClient';
 import { toast } from 'sonner';
 import { useTranslation } from 'react-i18next';
-import { ParserInfo } from '@/app/infra/entities/api';
-import { CustomApiError, I18nObject } from '@/app/infra/entities/common';
+import { KnowledgeEngineInfo, ParserInfo } from '@/app/infra/entities/api';
+import { CustomApiError } from '@/app/infra/entities/common';
 import { extractI18nObject } from '@/i18n/I18nProvider';
 
 const builtinExtensions = [
@@ -32,18 +32,38 @@ function fileExtension(file: File) {
   return file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
 }
 
+async function isPlainText(file: File) {
+  // Browsers can report a CSV as an Excel workbook or omit its MIME type.
+  const type =
+    mime.getType(fileExtension(file)) ||
+    (file.type === 'application/octet-stream' ? '' : file.type);
+  if (type && !type.startsWith('text/')) return false;
+
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const encoding =
+      bytes[0] === 0xff && bytes[1] === 0xfe
+        ? 'utf-16le'
+        : bytes[0] === 0xfe && bytes[1] === 0xff
+          ? 'utf-16be'
+          : 'utf-8';
+    const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    return !/\p{Cc}/u.test(text.replace(/[\t\r\n]/g, ''));
+  } catch {
+    return false;
+  }
+}
+
 interface FileUploadZoneProps {
   kbId: string;
-  ragEngineName?: I18nObject;
-  ragEngineCapabilities?: string[];
+  engine?: KnowledgeEngineInfo;
   onUploadSuccess: () => void;
   onUploadError: (error: string) => void;
 }
 
 export default function FileUploadZone({
   kbId,
-  ragEngineName,
-  ragEngineCapabilities,
+  engine,
   onUploadSuccess,
   onUploadError,
 }: FileUploadZoneProps) {
@@ -60,7 +80,9 @@ export default function FileUploadZone({
   const lookupFile = useRef<File | null>(null);
 
   const ragEngineCanParse =
-    ragEngineCapabilities?.includes('doc_parsing') ?? false;
+    engine?.capabilities?.includes('doc_parsing') ?? false;
+  const hasLangRagTextFallback =
+    ragEngineCanParse && engine?.plugin_id === 'langbot-team/LangRAG';
   const builtinAvailable =
     ragEngineCanParse &&
     pendingFile &&
@@ -91,7 +113,9 @@ export default function FileUploadZone({
     installedParsers.flatMap((parser) => parser.supported_mime_types),
   );
   const formats = new Set(ragEngineCanParse ? builtinExtensions : []);
+  if (hasLangRagTextFallback) formats.add('.csv');
   const accepted = new Set(formats);
+  if (hasLangRagTextFallback) accepted.add('text/*');
   for (const type of pluginTypes) {
     const primary = mime.getExtension(type);
     formats.add(primary ? `.${primary}` : type);
@@ -152,7 +176,9 @@ export default function FileUploadZone({
       const builtin =
         ragEngineCanParse && builtinExtensions.includes(extension);
       const fileType =
-        !file.type || file.type === 'application/octet-stream'
+        !file.type ||
+        file.type === 'application/octet-stream' ||
+        (extension === '.csv' && file.type === 'application/vnd.ms-excel')
           ? mime.getType(extension) || file.type
           : file.type;
       lookupFile.current = file;
@@ -163,10 +189,13 @@ export default function FileUploadZone({
             .then((resp) => resp.parsers)
             .catch(() => [])
         : [];
+      const nativeOnly =
+        parsers.length === 0 &&
+        (builtin || (hasLangRagTextFallback && (await isPlainText(file))));
       if (lookupFile.current !== file) return;
       lookupFile.current = null;
       setLoadingParsers(false);
-      if (builtin && parsers.length === 0) {
+      if (nativeOnly) {
         await doUpload(file);
         return;
       }
@@ -174,7 +203,14 @@ export default function FileUploadZone({
       setSelectedParser(builtin ? 'builtin' : (parsers[0]?.plugin_id ?? ''));
       setPendingFile(file);
     },
-    [isUploading, loadingParsers, ragEngineCanParse, doUpload, t],
+    [
+      isUploading,
+      loadingParsers,
+      ragEngineCanParse,
+      hasLangRagTextFallback,
+      doUpload,
+      t,
+    ],
   );
 
   const handleConfirmUpload = useCallback(() => {
@@ -262,8 +298,8 @@ export default function FileUploadZone({
                   <SelectContent>
                     {builtinAvailable && (
                       <SelectItem value="builtin">
-                        {ragEngineName
-                          ? extractI18nObject(ragEngineName)
+                        {engine?.name
+                          ? extractI18nObject(engine.name)
                           : t('knowledge.documentsTab.builtInParser')}
                       </SelectItem>
                     )}
